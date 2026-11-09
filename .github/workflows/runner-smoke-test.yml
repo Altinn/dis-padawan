@@ -1,0 +1,94 @@
+name: Runner smoke test
+
+# Manual test for the self-hosted runner setup (Altinn/altinn-platform#4404):
+# checks that the KEDA scaler starts runners and that they register and pick up jobs.
+#
+# Two waves:
+#   1. "cold start": one job, started from idle.
+#   2. "burst": <parallel> jobs at once. Each one reports how long it waited after
+#      wave 1 finished (queue time + runner start + registration).
+#
+# Nothing here calls the GitHub API, so the test adds no load to the shared App rate limit
+# beyond what the scaler and runner registration use anyway.
+
+on:
+  workflow_dispatch:
+    inputs:
+      parallel:
+        description: Jobs in the burst wave
+        type: choice
+        options: ['1', '3', '5', '10']
+        default: '5'
+      hold_seconds:
+        description: Seconds each burst job keeps its runner busy
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-smoke-test
+  cancel-in-progress: false
+
+jobs:
+  cold-start:
+    name: Cold start
+    runs-on: self-hosted
+    timeout-minutes: 30
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      finished_at: ${{ steps.plan.outputs.finished_at }}
+    steps:
+      - name: Runner info
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner name:  ${RUNNER_NAME}"
+          echo "Hostname:     $(hostname)"
+          echo "OS/arch:      ${RUNNER_OS}/${RUNNER_ARCH}"
+          echo "INSTALL_ID:   $([ -n "${INSTALL_ID:-}" ] && echo set || echo 'not set (installation lookup used)')"
+
+      - name: Plan burst
+        id: plan
+        shell: bash
+        env:
+          PARALLEL: ${{ inputs.parallel }}
+        run: |
+          set -euo pipefail
+          jobs=$(seq -s, 1 "$PARALLEL")
+          echo "jobs=[${jobs}]" >> "$GITHUB_OUTPUT"
+          echo "finished_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Cold start"
+            echo "Picked up by \`${RUNNER_NAME}\`. Burst wave: ${PARALLEL} job(s)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  burst:
+    name: Burst ${{ matrix.n }}
+    needs: cold-start
+    runs-on: self-hosted
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        n: ${{ fromJSON(needs.cold-start.outputs.jobs) }}
+    steps:
+      - name: Report wait time
+        shell: bash
+        env:
+          N: ${{ matrix.n }}
+          WAVE1_FINISHED_AT: ${{ needs.cold-start.outputs.finished_at }}
+        run: |
+          set -euo pipefail
+          waited=$(( $(date +%s) - WAVE1_FINISHED_AT ))
+          echo "Job ${N} on ${RUNNER_NAME} ($(hostname)), waited ~${waited}s after the cold start finished"
+          echo "| ${N} | \`${RUNNER_NAME}\` | ${waited}s |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hold runner
+        shell: bash
+        env:
+          HOLD: ${{ inputs.hold_seconds }}
+        # Keeps the runners busy at the same time, so the scaler has to start one per job
+        # instead of reusing a finished one.
+        run: sleep "$HOLD"
